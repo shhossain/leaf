@@ -96,8 +96,8 @@ fn board_frontmatter(lines: &[String]) -> Option<usize> {
 
 pub fn is_board(text: &str) -> bool {
     // Only the head is needed; don't split a big file just to look.
-    let head = &text[..text.len().min(4096)];
-    let head = &head[..head.char_indices().last().map_or(0, |(i, c)| i + c.len_utf8())];
+    // Byte 4096 can fall inside a multi-byte char (e.g. Bangla): back up to a boundary.
+    let head = &text[..text.floor_char_boundary(4096)];
     board_frontmatter(&split_lines(head)).is_some()
 }
 
@@ -437,6 +437,13 @@ mod tests {
 
     fn titles(text: &str) -> Vec<Vec<String>> {
         parse(text).unwrap().lanes.iter().map(|l| l.cards.iter().map(|c| c.text.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn is_board_handles_multibyte_text_at_the_cutoff() {
+        // 'ক' is 3 bytes; 4095 ASCII bytes put it across the 4096 cutoff.
+        let text = format!("{}ক rest", "a".repeat(4095));
+        assert!(!is_board(&text));
     }
 
     #[test]
