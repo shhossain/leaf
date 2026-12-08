@@ -1,6 +1,6 @@
 [package]
 name = "leaf"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 description = "A lightweight, viewer-first text editor for macOS with lazy tabs"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "6"
 encoding_rs = "0.8"
 memchr = "2"
+markdown = "1" # the parser the page uses: maps its blocks to lines
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 similar = "2"

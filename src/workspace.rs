@@ -274,11 +274,17 @@ impl DocTab {
     /// Where the reader is: the viewer's top line or the editor's cursor line.
     fn current_line(&self, cx: &App) -> usize {
         match &self.state {
-            TabState::Viewing { viewer, .. } => viewer.read(cx).top_line(),
-            TabState::Editing { editor, .. } => editor.read(cx).cursor_position().line as usize,
+            TabState::Viewing { viewer, .. } => viewer.read(cx).top_line(cx),
+            TabState::Editing { editor, .. } => editor_top_line(editor, cx),
             _ => self.top_line,
         }
     }
+}
+
+/// The first line visible in the editor (its cursor line before it has laid out).
+fn editor_top_line(editor: &Entity<EditorState>, cx: &App) -> usize {
+    let state = editor.read(cx);
+    state.visible_row_range().map_or(state.cursor_position().line as usize, |rows| rows.start)
 }
 
 /// A side-by-side comparison of two files.
@@ -1211,7 +1217,7 @@ impl Workspace {
         match &self.tabs[ix].state {
             TabState::Viewing { viewer, .. } => {
                 let (doc, top, at) =
-                    viewer.update(cx, |viewer, _| (viewer.doc().clone(), viewer.top_line(), viewer.take_edit_at()));
+                    viewer.update(cx, |viewer, cx| (viewer.doc().clone(), viewer.top_line(cx), viewer.take_edit_at()));
                 // A double-click puts the cursor where you clicked; ⌘E keeps the reading position.
                 let cursor = match at {
                     Some(pos) => {
@@ -1264,20 +1270,28 @@ impl Workspace {
                 });
                 // Keep the reader's place: the text reaches the editor on its first paint.
                 let target = editor.clone();
+                let keep_top = at.is_none().then_some(top);
                 cx.on_next_frame(window, move |_, window, cx| {
                     target.update(cx, |state, cx| {
                         state.set_cursor_position(cursor, window, cx);
+                        // ⌘E: the line that was at the top stays at the top.
+                        if let (Some(top), Some(line_height)) = (keep_top, state.line_height()) {
+                            let row = state.display_map().buffer_line_to_display_row(top);
+                            let x = state.scroll_offset().x;
+                            state.set_scroll_offset(point(x, -(line_height * row as f32)), cx);
+                        }
                         state.focus(window, cx);
                     });
                 });
                 self.tabs[ix].state = TabState::Editing { editor, prose, doc, _changes: changes };
             }
             TabState::Editing { editor, .. } => {
-                let top = editor.read(cx).cursor_position().line as usize;
+                // The viewer opens at the line that was at the top of the editor.
+                let top = editor_top_line(editor, cx);
                 // Rebuild from the editor even when clean: edits may already be saved.
                 let text = editor.read(cx).text().to_string();
                 let doc = Arc::new(Document::new(Bytes::Owned(text.into_bytes()), false));
-                self.tabs[ix].state = self.viewing(ix, doc, top.saturating_sub(5), cx);
+                self.tabs[ix].state = self.viewing(ix, doc, top, cx);
                 self.focus_tab(ix, window, cx);
             }
             _ => {}

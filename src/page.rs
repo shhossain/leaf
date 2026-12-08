@@ -47,6 +47,29 @@ pub(super) fn taskify(markdown: &str) -> String {
     out
 }
 
+/// Byte ranges of the top-level blocks of Markdown `text`: the rows of the
+/// page's list. Parsed with the options the page uses (GFM and math).
+fn block_spans(text: &str) -> Vec<Range<usize>> {
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    let Ok(markdown::mdast::Node::Root(root)) = markdown::to_mdast(text, &options) else { return Vec::new() };
+    let mut end = 0;
+    root.children
+        .iter()
+        .map(|node| {
+            let span = node.position().map_or(end..end, |p| p.start.offset..p.end.offset);
+            end = span.end;
+            span
+        })
+        .collect()
+}
+
+/// The 0-based line that byte `offset` of `text` is on.
+fn line_of(text: &str, offset: usize) -> usize {
+    memchr::memchr_iter(b'\n', &text.as_bytes()[..offset.min(text.len())]).count()
+}
+
 /// Words in `text`, for the toolbar.
 pub(super) fn count_words(text: &str) -> usize {
     text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()
@@ -99,24 +122,96 @@ impl Viewer {
         }
     }
 
-    /// Scrolls the page to the text of source `line`.
-    pub(super) fn reveal_in_page(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
-        let Some((text, state)) = self.page_state.clone() else { return false };
-        // The page scrolls by rendered text; map the source line (or the next
-        // line with text) to its rendered range.
-        let mut offset = 0;
-        let mut target = None;
-        for (ix, l) in text.split('\n').enumerate() {
-            if ix >= self.source_line_to_page(line) && !l.trim().is_empty() {
-                target = Some(offset..offset + l.len());
-                break;
-            }
-            offset += l.len() + 1;
+    /// The page's top-level blocks (the rows of its list) as byte ranges of
+    /// its text, parsed the way the page parses it. Cached per text.
+    fn page_blocks(&self) -> Option<Rc<Vec<Range<usize>>>> {
+        let (text, _) = self.page_state.as_ref()?;
+        let mut cache = self.page_blocks.borrow_mut();
+        if let Some((cached, blocks)) = cache.as_ref()
+            && cached == text
+        {
+            return Some(blocks.clone());
         }
-        let Some(source) = target else { return false };
+        let blocks = Rc::new(block_spans(text));
+        *cache = Some((text.clone(), blocks.clone()));
+        Some(blocks)
+    }
+
+    /// The page's list and blocks, once the page shows its current text.
+    fn page_layout(&self, cx: &App) -> Option<(SharedString, ListState, Rc<Vec<Range<usize>>>)> {
+        let (text, state) = self.page_state.as_ref()?;
+        let state = state.read(cx);
+        if state.rendered_text().source() != text.as_ref() {
+            return None; // still parsing
+        }
+        let blocks = self.page_blocks()?;
+        let list = state.list_state().clone();
+        (!blocks.is_empty() && list.item_count() == blocks.len()).then(|| (text.clone(), list, blocks))
+    }
+
+    /// The source line at the top of the page, or `None` before it has laid out.
+    pub(super) fn page_top_line(&self, cx: &App) -> Option<usize> {
+        let (text, list, blocks) = self.page_layout(cx)?;
+        let top = list.logical_scroll_top();
+        let ix = top.item_ix.min(blocks.len() - 1);
+        let span = &blocks[ix];
+        let first = line_of(&text, span.start);
+        let last = line_of(&text, span.end.saturating_sub(1).max(span.start));
+        let mut line = first;
+        // Part way down a long block (a list, a code block): estimate the line.
+        if top.item_ix == ix && top.offset_in_item > px(0.) && last > first {
+            if let Some(bounds) = list.bounds_for_item(ix).filter(|b| b.size.height > px(0.)) {
+                let fraction = (top.offset_in_item / bounds.size.height).clamp(0., 1.);
+                line = (first + ((last - first + 1) as f32 * fraction) as usize).min(last);
+            }
+        }
+        Some(self.page_line_to_source(line))
+    }
+
+    /// The offset in the page's rendered text of the block at its top.
+    pub(super) fn page_top_rendered_offset(&self, cx: &App) -> usize {
+        let Some((_, list, blocks)) = self.page_layout(cx) else { return 0 };
+        let Some((_, state)) = &self.page_state else { return 0 };
         let rendered = state.read(cx).rendered_text();
-        let Some(range) = rendered.range_for_source(source) else { return false };
-        state.update(cx, |state, cx| state.reveal_range(range.start..range.start, cx)).is_ok()
+        // Blocks that render no text (a rule) have no range; use the next one.
+        let ix = list.logical_scroll_top().item_ix;
+        blocks[ix.min(blocks.len())..]
+            .iter()
+            .find_map(|span| rendered.range_for_source(span.clone()))
+            .map_or(0, |range| range.start)
+    }
+
+    /// Scrolls the page so the text of source `line` is at its top. Returns
+    /// false while the page isn't laid out yet: call again on a later frame.
+    pub(super) fn reveal_in_page(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        let Some((text, list, blocks)) = self.page_layout(cx) else { return false };
+        let page_line = self.source_line_to_page(line);
+        let offset = text.split('\n').take(page_line).map(|l| l.len() + 1).sum::<usize>().min(text.len());
+        // The block holding the line, or the next one (blank lines between blocks).
+        let ix = blocks.partition_point(|b| b.end <= offset).min(blocks.len() - 1);
+        let span = &blocks[ix];
+        let first = line_of(&text, span.start);
+        let last = line_of(&text, span.end.saturating_sub(1).max(span.start));
+        if page_line <= first || last <= first {
+            list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+            return true;
+        }
+        // Inside a long block: its height is known once it has been laid out.
+        let laid_out = (list.logical_scroll_top().item_ix == ix)
+            .then(|| list.bounds_for_item(ix))
+            .flatten()
+            .filter(|b| b.size.height > px(0.));
+        match laid_out {
+            Some(bounds) => {
+                let fraction = (page_line - first) as f32 / (last - first + 1) as f32;
+                list.scroll_to(ListOffset { item_ix: ix, offset_in_item: bounds.size.height * fraction });
+                true
+            }
+            None => {
+                list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+                false
+            }
+        }
     }
 
     /// After a double-click on the page: edit at the paragraph that was clicked.
@@ -189,7 +284,7 @@ impl Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{count_words, task_marker, taskify};
+    use super::{block_spans, count_words, line_of, task_marker, taskify};
 
     #[test]
     fn checklist_boxes_become_links() {
@@ -203,5 +298,13 @@ mod tests {
         assert!(out.contains("- [ ] code"));
         assert!(out.contains("  * [☑](leaf-task:5) b"));
         assert_eq!(count_words("Hello, world — 42 times."), 4);
+    }
+
+    #[test]
+    fn blocks_map_to_lines() {
+        let md = "# Title\n\nPara one\nstill one\n\n- a\n- b\n\n```\ncode\n\nmore\n```\n";
+        let blocks = block_spans(md);
+        let lines: Vec<_> = blocks.iter().map(|b| (line_of(md, b.start), line_of(md, b.end - 1))).collect();
+        assert_eq!(lines, [(0, 0), (2, 3), (5, 6), (8, 12)]);
     }
 }

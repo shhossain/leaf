@@ -13,7 +13,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, h_flex,
     input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
-    text::{SelectionFormat, TextView, TextViewState},
+    text::{RangeHighlight, SelectionFormat, TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -59,6 +59,8 @@ const MAX_WRAP_BYTES: usize = 1024 * 1024;
 /// Highlighted chunks kept around for scrolling back and forth.
 const CHUNK_CACHE: usize = 8;
 const MAX_MATCHES: usize = 100_000;
+/// Find matches marked in a rendered page at once (the count shows them all).
+const MAX_PAGE_HIGHLIGHTS: usize = 10_000;
 /// Lines a filter shows at most.
 const MAX_FILTER_LINES: usize = 1_000_000;
 /// Frames to wait for the line list's first layout before dropping a scroll.
@@ -247,6 +249,8 @@ struct FindBar {
     /// Absolute byte ranges, sorted.
     matches: Arc<Vec<Range<usize>>>,
     current: Option<usize>,
+    /// The matches index the rendered page's text, not the file.
+    page: bool,
     searching: Option<Task<()>>,
     _events: Subscription,
 }
@@ -323,6 +327,8 @@ pub struct Viewer {
     log_levels: bool,
     /// A line to show in the page once it has rendered: (line, tries).
     pending_page_line: Option<(usize, u8)>,
+    /// The page's top-level blocks, for mapping its scroll position to lines.
+    page_blocks: std::cell::RefCell<Option<(SharedString, Rc<Vec<Range<usize>>>)>>,
     /// (document, words) for the toolbar's word count.
     word_cache: std::cell::Cell<Option<(usize, usize)>>,
 }
@@ -372,6 +378,7 @@ impl Viewer {
             log_levels,
             word_cache: std::cell::Cell::new(None),
             pending_page_line: None,
+            page_blocks: Default::default(),
         };
         if this.rich == Some(RichKind::Markdown) {
             this.board = BoardState::detect(&this.doc);
@@ -464,12 +471,37 @@ impl Viewer {
                 };
             }
             _ => {
-                if self.preview.take().is_none() {
-                    self.preview = self.build_preview();
+                if self.preview.is_some() {
+                    self.leave_page(cx);
+                } else {
+                    self.show_page(cx);
                 }
             }
         }
+        if self.find.is_some() {
+            self.run_search(cx); // the matches are in the other view's text
+        }
         cx.notify();
+    }
+
+    /// Shows the rendered page at the line the source view is showing.
+    fn show_page(&mut self, cx: &App) {
+        let top = self.top_line(cx);
+        self.preview = self.build_preview();
+        if self.preview.is_some() {
+            self.pending_page_line = Some((top, 0));
+        }
+    }
+
+    /// Shows numbered source lines in place of the page, at the same place.
+    fn leave_page(&mut self, cx: &App) {
+        if self.preview.is_none() {
+            return;
+        }
+        let top = self.top_line(cx);
+        self.preview = None;
+        self.pending_page_line = None;
+        self.pending_scroll = Some((top, false));
     }
 
     /// Pretty-prints the JSON in the background and shows that instead.
@@ -524,7 +556,14 @@ impl Viewer {
             return; // pages already wrap; huge files keep their lines
         }
         self.wrap = !self.wrap;
-        self.preview = if self.wrap { self.build_preview() } else { None };
+        if self.wrap {
+            self.show_page(cx);
+        } else {
+            self.leave_page(cx);
+        }
+        if self.find.is_some() {
+            self.run_search(cx);
+        }
         cx.notify();
     }
 
@@ -642,7 +681,15 @@ impl Viewer {
         }
     }
 
-    pub fn top_line(&self) -> usize {
+    pub fn top_line(&self, cx: &App) -> usize {
+        if self.preview.is_some() {
+            if let Some((line, _)) = self.pending_page_line {
+                return line; // not shown yet
+            }
+            if let Some(line) = self.page_top_line(cx) {
+                return line;
+            }
+        }
         let offset = self.scroll.0.borrow().base_handle.offset();
         let row = ((-offset.y / self.row_height).max(0.) as usize).min(self.row_count() - 1);
         self.line_of_row(row)
@@ -757,7 +804,7 @@ impl Viewer {
         let (row_height, gutter_width) = (self.row_height, self.gutter_width);
 
         let selection = self.selection();
-        let find = self.find.as_ref().map(|f| (f.matches.clone(), f.current));
+        let find = self.find.as_ref().filter(|f| !f.page).map(|f| (f.matches.clone(), f.current));
         // A selected word is marked wherever else it appears on screen.
         let word: Option<Vec<u8>> = selection.filter(|(s, e)| s.line == e.line && e.col > s.col + 1).and_then(|(s, e)| {
             let text = self.doc.slice(self.doc.line_range(s.line));
@@ -969,6 +1016,7 @@ impl Viewer {
             if !self.reveal_in_page(line, cx) {
                 self.pending_page_line = Some((line, 0)); // once the page has rendered
             }
+            cx.notify();
             return;
         }
         self.flash_line = Some(line);
@@ -1124,7 +1172,7 @@ impl Viewer {
             self.focus_board_filter(window, cx);
             return;
         }
-        self.preview = None; // find works on lines: show the source
+        // A rendered page stays rendered: find searches the text it shows.
         self.filter = None;
         if self.find.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
@@ -1137,19 +1185,32 @@ impl Viewer {
                 input,
                 matches: Arc::default(),
                 current: None,
+                page: false,
                 searching: None,
                 _events: events,
             });
         }
         let input = self.find.as_ref().expect("just opened").input.clone();
         // Seed the query from a single-line selection, like most editors.
-        if let Some((start, end)) = self.selection().filter(|(s, e)| s.line == e.line) {
-            let text = self.doc.text(self.offset_of(start)..self.offset_of(end)).into_owned();
+        let selected = match self.shown_page() {
+            Some(state) => Some(state.read(cx).selected_text()).filter(|t| !t.trim().is_empty() && !t.contains('\n')),
+            None => self
+                .selection()
+                .filter(|(s, e)| s.line == e.line)
+                .map(|(start, end)| self.doc.text(self.offset_of(start)..self.offset_of(end)).into_owned()),
+        };
+        if let Some(text) = selected {
             input.update(cx, |state, cx| state.set_value(text, window, cx));
             self.run_search(cx);
         }
         input.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+    }
+
+    /// The rendered page's state, while the page is what shows.
+    fn shown_page(&self) -> Option<Entity<TextViewState>> {
+        let showing_board = self.board.as_ref().is_some_and(|b| b.visible);
+        (self.preview.is_some() && !showing_board).then(|| self.page_state.as_ref().map(|(_, s)| s.clone())).flatten()
     }
 
     /// Opens the find bar with `query` and jumps to the first match (used when
@@ -1164,7 +1225,14 @@ impl Viewer {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
-        let from = self.doc.line_range(self.top_line()).start;
+        if self.preview.is_some() && !self.board.as_ref().is_some_and(|b| b.visible) {
+            self.run_page_search(cx);
+            return;
+        }
+        if let Some((_, state)) = &self.page_state {
+            state.update(cx, |state, cx| state.clear_range_highlights(cx));
+        }
+        let from = self.doc.line_range(self.top_line(cx)).start;
         let doc = self.doc.clone();
         let Some(find) = self.find.as_mut() else { return };
         let query = find.input.read(cx).value().to_string();
@@ -1176,6 +1244,46 @@ impl Viewer {
                     find.current = (!matches.is_empty())
                         .then(|| matches.partition_point(|m| m.start < from) % matches.len());
                     find.matches = Arc::new(matches);
+                    find.page = false;
+                }
+                viewer.reveal_current_match(cx);
+            })
+            .ok();
+        }));
+    }
+
+    /// Find in a rendered page: searches the text the page shows (no Markdown
+    /// syntax), once the page has parsed its current text.
+    fn run_page_search(&mut self, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_mut() else { return };
+        let query = find.input.read(cx).value().to_string();
+        find.searching = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let mut tries = 0;
+            let (text, from) = loop {
+                let ready = this
+                    .update(cx, |viewer, cx| {
+                        let state = viewer.shown_page()?;
+                        let rendered = state.read(cx).rendered_text();
+                        (viewer.preview.as_deref() == Some(rendered.source()))
+                            .then(|| (rendered.as_str().to_string(), viewer.page_top_rendered_offset(cx)))
+                    })
+                    .ok();
+                match ready {
+                    None => return, // closed
+                    Some(Some(found)) => break found,
+                    Some(None) if tries < 40 => tries += 1,
+                    Some(None) => return,
+                }
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            };
+            let matches = cx.background_executor().spawn(async move { search_text(&text, &query) }).await;
+            this.update(cx, |viewer, cx| {
+                if let Some(find) = viewer.find.as_mut() {
+                    find.current = (!matches.is_empty())
+                        .then(|| matches.partition_point(|m| m.start < from) % matches.len());
+                    find.matches = Arc::new(matches);
+                    find.page = true;
                 }
                 viewer.reveal_current_match(cx);
             })
@@ -1195,17 +1303,56 @@ impl Viewer {
     }
 
     fn reveal_current_match(&mut self, cx: &mut Context<Self>) {
+        if self.find.as_ref().is_some_and(|f| f.page) {
+            self.highlight_page_matches(cx);
+            return;
+        }
         let Some(m) = self.find.as_ref().and_then(|f| f.matches.get(f.current?).cloned()) else {
             cx.notify();
             return;
         };
         let (start, end) = (self.pos_of_offset(m.start), self.pos_of_offset(m.end));
         (self.anchor, self.head) = (Some(start), end);
-        let top = self.top_line();
+        let top = self.top_line(cx);
         if start.line < top || start.line as f32 >= top as f32 + self.page_rows() {
             self.pending_scroll = Some((start.line, true));
         }
         cx.notify();
+    }
+
+    /// Marks the find matches in the rendered page and scrolls to the current one.
+    fn highlight_page_matches(&mut self, cx: &mut Context<Self>) {
+        let (Some(find), Some(state)) = (self.find.as_ref(), self.shown_page()) else { return };
+        let (matches, current) = (find.matches.clone(), find.current);
+        let theme = cx.theme();
+        let (match_bg, current_bg) = (theme.warning.opacity(0.25), theme.warning.opacity(0.6));
+        state.update(cx, |state, cx| {
+            // The current match goes last so it paints over the others.
+            let others = matches
+                .iter()
+                .enumerate()
+                .filter(|(ix, _)| Some(*ix) != current)
+                .take(MAX_PAGE_HIGHLIGHTS)
+                .map(|(_, m)| RangeHighlight::new(m.clone(), match_bg));
+            let current = current.and_then(|c| matches.get(c)).cloned();
+            let all = others.chain(current.clone().map(|m| RangeHighlight::new(m, current_bg)));
+            if state.set_range_highlights(all, cx).is_err() {
+                state.clear_range_highlights(cx);
+            }
+            if let Some(m) = current {
+                let _ = state.reveal_range(m, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Closes the find bar and takes its marks off the page.
+    fn close_find(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self.find.take().is_some();
+        if closed && let Some((_, state)) = &self.page_state {
+            state.update(cx, |state, cx| state.clear_range_highlights(cx));
+        }
+        closed
     }
 
     fn on_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
@@ -1219,8 +1366,9 @@ impl Viewer {
     // ── filter ─────────────────────────────────────────────────────────────
 
     fn on_filter(&mut self, _: &FilterLines, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview = None;
-        (self.find, self.goto) = (None, None);
+        self.leave_page(cx); // filtering works on lines
+        self.close_find(cx);
+        self.goto = None;
         if self.filter.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Show lines containing…  (/regex/)"));
             let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
@@ -1243,7 +1391,7 @@ impl Viewer {
     }
 
     fn run_filter(&mut self, cx: &mut Context<Self>) {
-        let keep_line = self.top_line();
+        let keep_line = self.top_line(cx);
         let doc = self.doc.clone();
         let Some(filter) = self.filter.as_mut() else { return };
         let query = filter.input.read(cx).value().to_string();
@@ -1275,7 +1423,6 @@ impl Viewer {
     // ── go to line ─────────────────────────────────────────────────────────
 
     fn on_goto(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
-        self.preview = None;
         self.filter = None;
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("Go to line (1–{})", self.doc.line_count()))
@@ -1285,9 +1432,8 @@ impl Viewer {
                 let value = input.read(cx).value().trim().to_string();
                 if let Ok(line) = value.parse::<usize>() {
                     let line = line.clamp(1, this.doc.line_count()) - 1;
-                    this.pending_scroll = Some((line, true));
-                    this.flash_line = Some(line);
                     (this.anchor, this.head) = (None, Pos { line, col: 0 });
+                    this.go_to_line(line, cx); // in the page too
                 }
                 this.goto = None;
                 window.focus(&this.focus, cx);
@@ -1300,7 +1446,7 @@ impl Viewer {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.goto.take().is_some() || self.find.take().is_some() || self.filter.take().is_some() {
+        if self.goto.take().is_some() || self.close_find(cx) || self.filter.take().is_some() {
             window.focus(&self.focus, cx);
         } else {
             self.anchor = None;
@@ -1520,6 +1666,12 @@ fn for_each_match(doc: &Document, regex: &regex::bytes::Regex, mut f: impl FnMut
 }
 
 /// Every match of `query` in the document (capped).
+/// Matches of `query` in a rendered page's text.
+fn search_text(text: &str, query: &str) -> Vec<Range<usize>> {
+    let Some(regex) = build_matcher(query) else { return Vec::new() };
+    regex.find_iter(text.as_bytes()).filter(|m| !m.is_empty()).map(|m| m.range()).take(MAX_MATCHES).collect()
+}
+
 fn search(doc: &Document, query: &str) -> Vec<Range<usize>> {
     let Some(regex) = build_matcher(query) else { return Vec::new() };
     let mut found = Vec::new();
